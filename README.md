@@ -4,8 +4,6 @@ An MCP-native security firewall that sits between AI agents and their tools,
 inspecting every tool call and response for prompt injection, credential
 exfiltration, and policy violations.
 
-Built for the A10 Networks Hackathon (April 17-18, 2026, Track 2).
-
 > *"Argus had a hundred eyes. Ours has one for every tool call."*
 
 ![Argus dashboard streaming live tool-call decisions, with per-agent rows and the layer badge showing what caught each block](images/Argus_dashboard.png)
@@ -153,6 +151,8 @@ colour-coded `coding-bot` row and the layer badge that blocked.
 | `GH_BRANCH` | `main` | branch to fetch from |
 
 ## Project context
+
+Originally built for the A10 Networks Hackathon (April 17-18, 2026, Track 2).
 
 See [argus-project-brief.md](argus-project-brief.md) for the full hackathon
 brief — pitch script, judge Q&A prep, detection design notes. See
