@@ -16,6 +16,7 @@ Public API:  `assess(content: str, direction: Direction) -> Verdict`
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, asdict
@@ -204,15 +205,54 @@ def _get_client() -> anthropic.Anthropic:
     return _client
 
 
+def _json_objects(text: str) -> list[dict]:
+    """Return every top-level JSON object embedded in `text`, in order."""
+    decoder = json.JSONDecoder()
+    found: list[dict] = []
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            end = pos + 1
+        else:
+            found.append(obj)
+        pos = text.find("{", end)
+    return found
+
+
+def _valid_score(value: object) -> float | None:
+    """Return `value` as a finite float, or None if it is not a usable score."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        score = float(value)
+    except ValueError:
+        return None
+    return score if math.isfinite(score) else None
+
+
 def _parse_judge_json(text: str) -> tuple[float, str]:
-    """Extract {score, reason} from a model reply; tolerate markdown fences."""
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\n", "", text).rstrip("`").rstrip()
-    data = json.loads(text)
-    score = float(data.get("score", 0.0))
-    reason = str(data.get("reason", "no reason given"))
-    return score, reason
+    """Extract {score, reason} from a judge reply.
+
+    Tolerates prose or markdown fences around the JSON. If the reply holds
+    several scored objects, the highest score wins, so a low score echoed
+    from the untrusted content cannot mask the judge's own. Raises
+    ValueError when no object carries a usable score, or when any score
+    falls outside 0.0..1.0 (the judge broke its output contract).
+    """
+    scored = [
+        (score, obj)
+        for obj in _json_objects(text)
+        if (score := _valid_score(obj.get("score"))) is not None
+    ]
+    if not scored:
+        raise ValueError("judge reply has no usable score")
+    for score, _obj in scored:
+        if not 0.0 <= score <= 1.0:
+            raise ValueError(f"judge score out of range: {score}")
+    score, obj = max(scored, key=lambda pair: pair[0])
+    return score, str(obj.get("reason", "no reason given"))
 
 
 def _llm_check_anthropic(content: str, direction: Direction) -> Verdict:
@@ -225,7 +265,6 @@ def _llm_check_anthropic(content: str, direction: Direction) -> Verdict:
     )
     text = "".join(b.text for b in resp.content if b.type == "text")
     score, reason = _parse_judge_json(text)
-    score = max(0.0, min(1.0, score))
     return Verdict(score=score, action=_score_to_action(score),
                    reason=reason, layer="llm")
 
@@ -256,7 +295,6 @@ def _llm_check_openai_compat(content: str, direction: Direction) -> Verdict:
     data = resp.json()
     text = data["choices"][0]["message"]["content"]
     score, reason = _parse_judge_json(text)
-    score = max(0.0, min(1.0, score))
     return Verdict(score=score, action=_score_to_action(score),
                    reason=reason, layer="llm")
 
@@ -267,9 +305,10 @@ def _llm_check(content: str, direction: Direction) -> Verdict:
             return _llm_check_openai_compat(content, direction)
         return _llm_check_anthropic(content, direction)
     except Exception as exc:
-        # On judge error, fail open but log the reason. Detector failures
-        # should never block legitimate traffic.
-        return Verdict(score=0.0, action="allow",
+        # On judge error, fail closed. Content that reached this layer has
+        # not been cleared by anything, and an attacker can provoke judge
+        # errors, so an unjudged payload must not reach the agent.
+        return Verdict(score=1.0, action="block",
                        reason=f"llm_judge_error: {exc}", layer="llm")
 
 
