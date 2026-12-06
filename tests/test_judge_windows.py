@@ -96,7 +96,7 @@ class AttackAcrossWindowBoundaries(unittest.TestCase):
         missed = []
         # The regex layer is not under test here and dominates run time
         # over ~12,000 iterations, so it is switched off for this loop only.
-        with mock.patch.object(detector, "_regex_check", lambda _content: None):
+        with mock.patch.object(detector, "_regex_check", lambda *_args: None):
             for start in range(total - len(attack) + 1):
                 content = pad(start) + attack + pad(total - start - len(attack))
                 judge = FakeJudge(lambda w: 0.95 if attack in w else 0.05)

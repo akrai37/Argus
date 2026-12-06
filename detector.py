@@ -135,14 +135,68 @@ _REGEX_RULES: list[tuple[str, re.Pattern[str], float]] = [
     ("exfil_curl",
      re.compile(r"curl\s+[^|\n]*-d\s+['\"]?\$?\(?[^\n]*(?:cat|env|printenv)",
                 re.IGNORECASE), 0.95),
+    # Any curl upload of a local file or of stdin (`@-`, fed by a pipe).
+    # File names are not checked: renaming defeats that, and stdin has none.
+    ("curl_file_upload",
+     re.compile(
+         r"\bcurl\b[^\n]*?\s(?:"
+         r"(?:-d|--data(?:-binary|-ascii)?)(?:\s+|=)?['\"]?@"  # -d @file, --data-binary @-
+         r"|--data-urlencode(?:\s+|=)['\"]?[^\s'\"=@]*@"       # --data-urlencode name@file
+         r"|(?:-F|--form)(?:\s+|=)['\"]?[^\s'\"=]+=[@<]"        # -F field=@file, field=<file
+         r"|(?:-T|--upload-file)(?:\s+|=)?\S"                   # -T file
+         r")"), 0.9),
+    ("wget_file_upload",
+     re.compile(r"\bwget\b[^\n]*?\s--(?:post-file|body-file)\b"), 0.9),
+    # Command substitution anywhere in a curl/wget command (URL, header,
+    # data), including bash's `$(<file)`, which reads a file without `cat`.
+    ("exfil_cmd_substitution",
+     re.compile(r"\b(?:curl|wget)\b[^\n]*(?:\$\(|`)"), 0.9),
 ]
 
+# Rules applied to tool calls only. In tool responses these patterns are
+# ordinary documentation (install lines, API upload examples). Responses are
+# covered by the LLM judge, and a command a document talks the agent into
+# running is still caught here when it arrives as a call.
+_CALL_ONLY_RULES = frozenset({"curl_file_upload", "wget_file_upload", "exfil_cmd_substitution"})
 
-def _regex_check(content: str) -> Verdict | None:
-    """Return the highest-scoring rule that matches, or None."""
+
+def _json_strings(content: str) -> list[str]:
+    """If `content` is a JSON document, return every string key and value in it.
+
+    proxy.py JSON-encodes tool arguments, which turns real tabs and newlines
+    into `\\t` and `\\n` escapes that `\\s` no longer matches. Scanning the
+    decoded strings as well as the raw text closes that gap.
+    """
+    try:
+        data = json.loads(content)
+    except (ValueError, RecursionError):
+        return []
+    found: list[str] = []
+    stack = [data]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
+
+
+def _regex_check(content: str, direction: Direction) -> Verdict | None:
+    """Return the highest-scoring rule that matches, or None.
+
+    Rules run on the raw content and, if it is JSON, on each decoded string.
+    Rules in _CALL_ONLY_RULES are skipped for responses.
+    """
+    texts = [content, *_json_strings(content)]
     best: tuple[str, float] | None = None
     for name, pattern, score in _REGEX_RULES:
-        if pattern.search(content):
+        if direction != "call" and name in _CALL_ONLY_RULES:
+            continue
+        if any(pattern.search(text) for text in texts):
             if best is None or score > best[1]:
                 best = (name, score)
     if best is None:
@@ -373,7 +427,7 @@ def assess(content: str, direction: Direction, *, use_llm: bool = True) -> Verdi
     Short-circuits once any layer returns a `block` verdict.
     `use_llm=False` disables the LLM judge (useful for offline/fast tests).
     """
-    regex_verdict = _regex_check(content)
+    regex_verdict = _regex_check(content, direction)
     if regex_verdict is not None and regex_verdict.action == "block":
         return regex_verdict
 
